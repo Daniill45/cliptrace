@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 Embedding = tuple[float, ...]
+SENTENCE_INDEX_FAMILY = "speech-hybrid-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,22 @@ class TranscriptChunk:
     end_seconds: float
     text: str
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
+
+
+class TranscriptChunkingStrategy(Protocol):
+    """Convert timestamped transcript units into persistence-ready text windows."""
+
+    @property
+    def version(self) -> str: ...
+
+    def chunk(
+        self,
+        segments: Sequence[TranscriptSegment],
+        *,
+        video_duration_seconds: float,
+        language: str | None = None,
+    ) -> tuple[TranscriptChunk, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +65,7 @@ class IndexedFragment:
     transcript: str
     embedding: Embedding
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
 
 
 class SpeechTranscriber(Protocol):
@@ -75,3 +93,12 @@ class TextEmbedder(QueryEmbedder, Protocol):
     """Encode both indexed passages and online queries."""
 
     async def embed_documents(self, texts: Sequence[str]) -> Sequence[Embedding]: ...
+
+
+class CandidateReranker(Protocol):
+    """Score query-document pairs after first-stage retrieval."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    async def score(self, query: str, documents: Sequence[str]) -> Sequence[float]: ...

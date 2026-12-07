@@ -151,3 +151,21 @@ class VideoFragment(Base):
     transcript: Mapped[str] = mapped_column(Text, nullable=False)
     language: Mapped[str | None] = mapped_column(String(32), nullable=True)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=False)
+
+
+class VideoSentence(Base):
+    """One timed transcript unit, shared by overlapping retrieval fragments."""
+
+    __tablename__ = "video_sentences"
+    __table_args__ = (
+        CheckConstraint(
+            "start_seconds >= 0 AND end_seconds > start_seconds", name="ck_video_sentences_time"
+        ),
+    )
+    video_id: Mapped[UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    start_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    end_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    transcript: Mapped[str] = mapped_column(Text, nullable=False)

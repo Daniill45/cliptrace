@@ -16,7 +16,8 @@ from app.core.config import Settings
 from app.db.session import create_engine
 from app.main import create_app
 from app.repositories.search import FragmentInput, SearchIndexRepository
-from app.services.ml.contracts import Embedding
+from app.services.ml.contracts import SENTENCE_INDEX_FAMILY, Embedding, TranscriptSegment
+from app.services.search.boundaries import BoundaryDecision, OllamaBoundarySelector
 from tests.db_guard import EXPECTED_TEST_DATABASE
 
 
@@ -462,11 +463,20 @@ async def test_integration_database_is_isolated_and_migrated(
                     await connection.execute(text("SELECT version_num FROM alembic_version"))
                 ).scalars()
             )
+            fts_index_count = await connection.scalar(
+                text(
+                    "SELECT count(*) FROM pg_indexes "
+                    "WHERE schemaname = current_schema() "
+                    "AND tablename = 'video_fragments' "
+                    "AND indexname = 'ix_video_fragments_transcript_fts'"
+                )
+            )
     finally:
         await engine.dispose()
 
     assert database_name == EXPECTED_TEST_DATABASE
     assert applied_revisions == expected_heads
+    assert fts_index_count == 1
 
 
 class _FakeSemanticEmbedder:
@@ -481,16 +491,45 @@ class _FakeSemanticEmbedder:
         raise AssertionError(f"online API must not index documents: {texts!r}")
 
 
+class _FakeReranker:
+    model_id = "fake-cross-encoder-integration-v1"
+
+    async def score(self, query: str, documents: Sequence[str]) -> Sequence[float]:
+        assert query == "первый сюжет"
+        return tuple(3.0 if document == "первый сюжет" else 1.0 for document in documents)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_boundaries", [False, True])
 async def test_semantic_index_lifecycle_and_exact_pgvector_search(
+    with_boundaries: bool,
+    monkeypatch: pytest.MonkeyPatch,
     settings: Settings,
     clean_database: None,
     media_fixtures: dict[str, bytes],
 ) -> None:
     del clean_database
-    semantic_settings = settings.model_copy(update={"search_engine": "semantic"})
+    semantic_settings = settings.model_copy(
+        update={
+            "search_engine": "semantic",
+            "boundary_model": "qwen3:8b" if with_boundaries else None,
+        }
+    )
+
+    async def choose(self: OllamaBoundarySelector, payload: dict[str, object]) -> BoundaryDecision:
+        assert payload["query"] == "первый сюжет"
+        assert payload["sentences"] == [
+            [0, 2.0, 3.0, "Введение."],
+            [1, 3.0, 4.0, "первый сюжет"],
+            [2, 7.0, 9.0, "второй сюжет"],
+        ]
+        assert "anchor" not in payload
+        return BoundaryDecision(status="complete", first=1, last=1)
+
+    monkeypatch.setattr(OllamaBoundarySelector, "choose", choose)
     application = create_app(semantic_settings)
     application.state.query_embedder = _FakeSemanticEmbedder()
+    application.state.reranker = _FakeReranker()
 
     async with application.router.lifespan_context(application):
         transport = httpx.ASGITransport(app=application, raise_app_exceptions=False)
@@ -543,10 +582,35 @@ async def test_semantic_index_lifecycle_and_exact_pgvector_search(
                         video_id,
                         worker_id="integration-worker",
                         fragments=(
-                            FragmentInput(0, 2.0, 4.0, "первый сюжет", first_embedding, "ru"),
-                            FragmentInput(1, 7.0, 9.0, "второй сюжет", second_embedding, "ru"),
+                            FragmentInput(
+                                0,
+                                2.0,
+                                4.0,
+                                "Введение. первый сюжет" if with_boundaries else "первый сюжет",
+                                first_embedding,
+                                "ru",
+                                (
+                                    TranscriptSegment(2.0, 3.0, "Введение."),
+                                    TranscriptSegment(3.0, 4.0, "первый сюжет"),
+                                )
+                                if with_boundaries
+                                else (),
+                            ),
+                            FragmentInput(
+                                1,
+                                7.0,
+                                9.0,
+                                "второй сюжет",
+                                second_embedding,
+                                "ru",
+                                (TranscriptSegment(7.0, 9.0, "второй сюжет"),)
+                                if with_boundaries
+                                else (),
+                            ),
                         ),
-                        pipeline_version="integration-v1",
+                        pipeline_version=f"{SENTENCE_INDEX_FAMILY}/test"
+                        if with_boundaries
+                        else "integration-v1",
                         asr_model_version="fake-asr-v1",
                         embedding_model_version="fake-e5-v1",
                     )
@@ -563,14 +627,26 @@ async def test_semantic_index_lifecycle_and_exact_pgvector_search(
             )
             assert searched.status_code == 200, searched.text
             payload = searched.json()
-            assert payload["mode"] == "semantic-transcript"
-            assert [item["preview_text"] for item in payload["results"]] == [
-                "первый сюжет",
-                "второй сюжет",
-            ]
-            assert payload["results"][0]["score"] == pytest.approx(1.0)
-            assert payload["results"][0]["start_seconds"] == 1.0
+            assert payload["mode"] == "hybrid-transcript"
+            previews = [item["preview_text"] for item in payload["results"]]
+            assert previews == (
+                ["первый сюжет"] if with_boundaries else ["первый сюжет", "второй сюжет"]
+            )
+            if not with_boundaries:
+                assert payload["results"][0]["score"] == pytest.approx(0.9525741268)
+            assert payload["results"][0]["start_seconds"] == (2.0 if with_boundaries else 1.0)
             assert payload["results"][0]["end_seconds"] == 5.0
+
+            if with_boundaries:
+                # A rolled-back replacement must not leave the timeline out of sync.
+                async with factory() as session:
+                    repository = SearchIndexRepository(session)
+                    old = await repository.load_sentences(video_id)
+                    assert len(old) == 3
+                    await repository.replace_fragments(video_id, ())
+                    assert await repository.load_sentences(video_id) == ()
+                    await session.rollback()
+                    assert await repository.load_sentences(video_id) == old
 
             reindexed = await client.post(f"/api/v1/videos/{video_id}/search-index/reindex")
             assert reindexed.status_code == 202
