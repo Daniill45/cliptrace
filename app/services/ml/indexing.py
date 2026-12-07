@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from app.services.ml.contracts import (
+    SENTENCE_INDEX_FAMILY,
     IndexedFragment,
     SpeechTranscriber,
     TextEmbedder,
@@ -17,8 +18,6 @@ from app.services.search.base import VideoDescriptor
 
 class TranscriptIndexingService:
     """Transcribe one verified video and produce persistence-ready fragments."""
-
-    _PIPELINE_FAMILY = "speech-hybrid-v2"
 
     def __init__(
         self,
@@ -49,7 +48,7 @@ class TranscriptIndexingService:
 
     @property
     def pipeline_version(self) -> str:
-        return f"{self._PIPELINE_FAMILY}/{self._chunker.version}"
+        return f"{SENTENCE_INDEX_FAMILY}/{self._chunker.version}"
 
     async def index(
         self,
@@ -82,6 +81,7 @@ class TranscriptIndexingService:
                 transcript=chunk.text,
                 embedding=embedding,
                 language=chunk.language,
+                sentences=chunk.sentences,
             )
             for position, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True))
         )

@@ -19,7 +19,9 @@ from app.db.models.search import (
     SearchIndexStatus,
     VideoFragment,
     VideoSearchIndex,
+    VideoSentence,
 )
+from app.services.ml.contracts import TranscriptSegment
 
 
 class FragmentWrite(Protocol):
@@ -43,6 +45,9 @@ class FragmentWrite(Protocol):
     @property
     def language(self) -> str | None: ...
 
+    @property
+    def sentences(self) -> Sequence[TranscriptSegment]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class FragmentInput:
@@ -54,6 +59,7 @@ class FragmentInput:
     transcript: str
     embedding: Sequence[float]
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +247,20 @@ class SearchIndexRepository:
         if len(positions) != len(set(positions)):
             raise ValueError("fragment positions must be unique within a video")
 
+        # Overlapping chunks reference the same ASR sentences. Store each only once.
+        sentences = dict.fromkeys(s for f in normalized for s in f.sentences)
+        ordered = sorted(sentences, key=lambda s: (s.start_seconds, s.end_seconds))
+        await self._session.execute(delete(VideoSentence).where(VideoSentence.video_id == video_id))
+        self._session.add_all(
+            VideoSentence(
+                video_id=video_id,
+                position=i,
+                start_seconds=s.start_seconds,
+                end_seconds=s.end_seconds,
+                transcript=s.text,
+            )
+            for i, s in enumerate(ordered)
+        )
         await self._session.execute(delete(VideoFragment).where(VideoFragment.video_id == video_id))
         self._session.add_all(
             [
@@ -341,6 +361,15 @@ class SearchIndexRepository:
     ) -> Sequence[FragmentMatch]:
         """Compatibility alias for the dense retrieval channel."""
         return await self.search_dense(video_id, query_embedding, limit)
+
+    async def load_sentences(self, video_id: UUID) -> tuple[TranscriptSegment, ...]:
+        """Read the same generation as retrieval while its shared index lock is held."""
+        rows = await self._session.execute(
+            select(VideoSentence.start_seconds, VideoSentence.end_seconds, VideoSentence.transcript)
+            .where(VideoSentence.video_id == video_id)
+            .order_by(VideoSentence.position)
+        )
+        return tuple(TranscriptSegment(start, end, text) for start, end, text in rows)
 
     async def search_dense(
         self,
@@ -485,6 +514,17 @@ class SearchIndexRepository:
         language = fragment.language.strip() if fragment.language is not None else None
         if language == "":
             language = None
+        for sentence in fragment.sentences:
+            if (
+                not (
+                    fragment.start_seconds
+                    <= sentence.start_seconds
+                    < sentence.end_seconds
+                    <= fragment.end_seconds
+                )
+                or not sentence.text.strip()
+            ):
+                raise ValueError("Invalid timed sentence for fragment")
         return FragmentInput(
             position=fragment.position,
             start_seconds=float(fragment.start_seconds),
@@ -492,6 +532,7 @@ class SearchIndexRepository:
             transcript=transcript,
             embedding=SearchIndexRepository._normalize_embedding(fragment.embedding),
             language=language,
+            sentences=tuple(fragment.sentences),
         )
 
     @staticmethod

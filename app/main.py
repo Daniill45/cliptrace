@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -28,6 +29,7 @@ from app.repositories.videos import VideoRepository
 from app.services.media.probe import MediaProbe
 from app.services.media.storage import LocalStorage
 from app.services.ml.adapters import OnnxCrossEncoderReranker, OnnxE5Embedder
+from app.services.search.boundaries import OllamaBoundarySelector
 from app.services.search.mock import MockFixedTimestampSearchEngine
 
 logger = logging.getLogger(__name__)
@@ -99,8 +101,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "startup_database_not_ready",
                 extra={"event": "startup_database_not_ready"},
             )
-        yield
-        await engine.dispose()
+        try:
+            if resolved.search_engine == "semantic" and resolved.boundary_model:
+                async with httpx.AsyncClient(
+                    base_url=str(resolved.boundary_ollama_url),
+                    timeout=httpx.Timeout(30, connect=2),
+                    trust_env=False,
+                ) as client:
+                    app.state.boundary_selector = OllamaBoundarySelector(
+                        client, resolved.boundary_model
+                    )
+                    yield
+            else:
+                yield
+        finally:
+            app.state.boundary_selector = None
+            await engine.dispose()
 
     docs_url = "/docs" if resolved.app_env != "production" else None
     openapi_url = "/openapi.json" if resolved.app_env != "production" else None
@@ -119,6 +135,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.search_engine = search_engine
     app.state.query_embedder = query_embedder
     app.state.reranker = reranker
+    app.state.boundary_selector = None
 
     app.include_router(health_router)
     app.include_router(api_v1_router, prefix=resolved.api_v1_prefix)

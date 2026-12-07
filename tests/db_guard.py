@@ -35,5 +35,8 @@ async def truncate_videos(connection: AsyncConnection) -> None:
             f"connected database is {database_name!r}"
         )
     await connection.execute(
-        text("TRUNCATE TABLE video_fragments, video_search_indexes, videos RESTART IDENTITY")
+        text(
+            "TRUNCATE TABLE video_sentences, video_fragments, video_search_indexes, videos "
+            "RESTART IDENTITY"
+        )
     )

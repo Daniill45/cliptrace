@@ -53,7 +53,10 @@ def test_test_database_url_guard_accepts_only_expected_database() -> None:
         ("cliptrace", []),
         (
             EXPECTED_TEST_DATABASE,
-            ["TRUNCATE TABLE video_fragments, video_search_indexes, videos RESTART IDENTITY"],
+            [
+                "TRUNCATE TABLE video_sentences, video_fragments, video_search_indexes, videos "
+                "RESTART IDENTITY"
+            ],
         ),
     ],
 )

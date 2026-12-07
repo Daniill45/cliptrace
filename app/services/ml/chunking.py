@@ -385,6 +385,9 @@ class SemanticTranscriptChunker:
                     end_seconds=max(sentence.end_seconds for sentence in selected),
                     text=_join_text_parts(sentence.text for sentence in selected),
                     language=language,
+                    sentences=tuple(
+                        TranscriptSegment(s.start_seconds, s.end_seconds, s.text) for s in selected
+                    ),
                 )
             )
             if end >= len(sentences):
