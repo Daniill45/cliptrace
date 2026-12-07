@@ -16,10 +16,11 @@ from app.repositories.search import SearchIndexRepository
 from app.repositories.videos import VideoRepository
 from app.services.media.probe import MediaProbe
 from app.services.media.storage import LocalStorage
-from app.services.ml.contracts import QueryEmbedder
+from app.services.ml.contracts import CandidateReranker, QueryEmbedder
 from app.services.search.base import FragmentSearchEngine
+from app.services.search.boundaries import OllamaBoundarySelector
+from app.services.search.hybrid import HybridFragmentSearchEngine
 from app.services.search.indexes import ReadySearchIndexStore, SearchIndexService
-from app.services.search.semantic import SemanticFragmentSearchEngine
 from app.services.search.service import SearchService
 from app.services.videos import VideoService
 
@@ -61,15 +62,24 @@ def get_search_index_repository(
 
 def get_search_engine(
     request: Request,
-    indexes: Annotated[SearchIndexRepository, Depends(get_search_index_repository)],
+    session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings_dependency)],
 ) -> FragmentSearchEngine:
     if settings.search_engine == "mock":
         return cast(FragmentSearchEngine, request.app.state.search_engine)
     embedder = cast(QueryEmbedder, request.app.state.query_embedder)
-    return SemanticFragmentSearchEngine(
-        store=ReadySearchIndexStore(indexes),
+    reranker = cast(CandidateReranker, request.app.state.reranker)
+    selector = cast(OllamaBoundarySelector | None, request.app.state.boundary_selector)
+    return HybridFragmentSearchEngine(
+        store=ReadySearchIndexStore(session, include_sentences=selector is not None),
+        selector=selector,
         query_embedder=embedder,
+        reranker=reranker,
+        dense_candidate_limit=settings.hybrid_dense_candidate_limit,
+        lexical_candidate_limit=settings.hybrid_lexical_candidate_limit,
+        rerank_candidate_limit=settings.hybrid_rerank_candidate_limit,
+        rrf_k=settings.hybrid_rrf_k,
+        temporal_iou_threshold=settings.hybrid_temporal_iou_threshold,
         padding_seconds=settings.search_result_padding_seconds,
     )
 

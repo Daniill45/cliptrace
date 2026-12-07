@@ -19,6 +19,8 @@ from app.db.models.search import SearchIndexStatus
 from app.db.models.video import VideoStatus
 from app.repositories.search import FragmentMatch, SearchIndexRepository
 from app.repositories.videos import VideoRepository
+from app.services.ml.contracts import SENTENCE_INDEX_FAMILY
+from app.services.search.hybrid import RetrievedFragmentCandidates
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,8 +127,10 @@ class SearchIndexService:
 class ReadySearchIndexStore:
     """Expose only ready fragment sets to the online semantic engine."""
 
-    def __init__(self, repository: SearchIndexRepository) -> None:
-        self._repository = repository
+    def __init__(self, session: AsyncSession, *, include_sentences: bool = False) -> None:
+        self._session = session
+        self._repository = SearchIndexRepository(session)
+        self._include_sentences = include_sentences
 
     async def search(
         self,
@@ -143,3 +147,36 @@ class ReadySearchIndexStore:
         if index.status is not SearchIndexStatus.READY:
             raise SearchIndexNotReadyError(index.status.value)
         return await self._repository.search(video_id, query_embedding, limit)
+
+    async def retrieve(
+        self,
+        *,
+        video_id: UUID,
+        query_text: str,
+        query_embedding: Sequence[float],
+        dense_limit: int,
+        lexical_limit: int,
+    ) -> RetrievedFragmentCandidates:
+        """Check one index generation, then retrieve both channels sequentially."""
+        index = await self._repository.get_for_search(video_id)
+        if index is None:
+            raise SearchIndexNotReadyError(SearchIndexStatus.PENDING.value)
+        if index.status is SearchIndexStatus.FAILED:
+            raise SearchIndexFailedError
+        if index.status is not SearchIndexStatus.READY:
+            raise SearchIndexNotReadyError(index.status.value)
+        dense = await self._repository.search_dense(video_id, query_embedding, dense_limit)
+        lexical = await self._repository.search_lexical(video_id, query_text, lexical_limit)
+        sentences = (
+            await self._repository.load_sentences(video_id)
+            if self._include_sentences
+            and (dense or lexical)
+            and (index.pipeline_version or "").startswith(SENTENCE_INDEX_FAMILY + "/")
+            else ()
+        )
+        # This endpoint's read-only transaction owns the shared readiness lock. Materialize
+        # one generation and release the lock before the model runs or the worker reindexes.
+        await self._session.commit()
+        return RetrievedFragmentCandidates(
+            dense=tuple(dense), lexical=tuple(lexical), sentences=sentences
+        )

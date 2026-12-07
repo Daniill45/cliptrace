@@ -6,11 +6,12 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import bindparam, delete, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.search import (
@@ -18,7 +19,9 @@ from app.db.models.search import (
     SearchIndexStatus,
     VideoFragment,
     VideoSearchIndex,
+    VideoSentence,
 )
+from app.services.ml.contracts import TranscriptSegment
 
 
 class FragmentWrite(Protocol):
@@ -42,6 +45,9 @@ class FragmentWrite(Protocol):
     @property
     def language(self) -> str | None: ...
 
+    @property
+    def sentences(self) -> Sequence[TranscriptSegment]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class FragmentInput:
@@ -53,6 +59,7 @@ class FragmentInput:
     transcript: str
     embedding: Sequence[float]
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +247,20 @@ class SearchIndexRepository:
         if len(positions) != len(set(positions)):
             raise ValueError("fragment positions must be unique within a video")
 
+        # Overlapping chunks reference the same ASR sentences. Store each only once.
+        sentences = dict.fromkeys(s for f in normalized for s in f.sentences)
+        ordered = sorted(sentences, key=lambda s: (s.start_seconds, s.end_seconds))
+        await self._session.execute(delete(VideoSentence).where(VideoSentence.video_id == video_id))
+        self._session.add_all(
+            VideoSentence(
+                video_id=video_id,
+                position=i,
+                start_seconds=s.start_seconds,
+                end_seconds=s.end_seconds,
+                transcript=s.text,
+            )
+            for i, s in enumerate(ordered)
+        )
         await self._session.execute(delete(VideoFragment).where(VideoFragment.video_id == video_id))
         self._session.add_all(
             [
@@ -338,6 +359,24 @@ class SearchIndexRepository:
         query_embedding: Sequence[float],
         limit: int,
     ) -> Sequence[FragmentMatch]:
+        """Compatibility alias for the dense retrieval channel."""
+        return await self.search_dense(video_id, query_embedding, limit)
+
+    async def load_sentences(self, video_id: UUID) -> tuple[TranscriptSegment, ...]:
+        """Read the same generation as retrieval while its shared index lock is held."""
+        rows = await self._session.execute(
+            select(VideoSentence.start_seconds, VideoSentence.end_seconds, VideoSentence.transcript)
+            .where(VideoSentence.video_id == video_id)
+            .order_by(VideoSentence.position)
+        )
+        return tuple(TranscriptSegment(start, end, text) for start, end, text in rows)
+
+    async def search_dense(
+        self,
+        video_id: UUID,
+        query_embedding: Sequence[float],
+        limit: int,
+    ) -> Sequence[FragmentMatch]:
         """Run exact cosine search over fragments belonging to one video."""
         if limit <= 0:
             raise ValueError("limit must be positive")
@@ -357,19 +396,58 @@ class SearchIndexRepository:
                 .limit(limit)
             )
         ).all()
-        return [
-            FragmentMatch(
-                fragment_id=fragment.id,
-                video_id=fragment.video_id,
-                position=fragment.position,
-                start_seconds=fragment.start_seconds,
-                end_seconds=fragment.end_seconds,
-                transcript=fragment.transcript,
-                language=fragment.language,
-                score=float(similarity),
+        return self._to_fragment_matches(rows)
+
+    async def search_lexical(
+        self,
+        video_id: UUID,
+        query_text: str,
+        limit: int,
+    ) -> Sequence[FragmentMatch]:
+        """Run multilingual exact-term retrieval with PostgreSQL full-text search."""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        normalized_query = " ".join(query_text.split())
+        if not normalized_query:
+            raise ValueError("query_text must not be blank")
+        regconfig: Any = literal_column("'simple'::regconfig")
+        document = func.to_tsvector(regconfig, VideoFragment.transcript)
+        tsquery = func.websearch_to_tsquery(regconfig, bindparam("query_text"))
+        score = func.ts_rank_cd(document, tsquery).label("score")
+        statement = (
+            select(VideoFragment, score)
+            .join(
+                VideoSearchIndex,
+                VideoSearchIndex.video_id == VideoFragment.video_id,
             )
-            for fragment, similarity in rows
-        ]
+            .where(VideoFragment.video_id == video_id)
+            .where(VideoSearchIndex.status == SearchIndexStatus.READY)
+            .where(document.op("@@")(tsquery))
+            .order_by(score.desc(), VideoFragment.position.asc())
+            .limit(limit)
+        )
+        rows = (await self._session.execute(statement, {"query_text": normalized_query})).all()
+        return self._to_fragment_matches(rows)
+
+    @staticmethod
+    def _to_fragment_matches(
+        rows: Sequence[Row[tuple[VideoFragment, Any]]],
+    ) -> list[FragmentMatch]:
+        matches: list[FragmentMatch] = []
+        for fragment, raw_score in rows:
+            matches.append(
+                FragmentMatch(
+                    fragment_id=fragment.id,
+                    video_id=fragment.video_id,
+                    position=fragment.position,
+                    start_seconds=fragment.start_seconds,
+                    end_seconds=fragment.end_seconds,
+                    transcript=fragment.transcript,
+                    language=fragment.language,
+                    score=float(raw_score),
+                )
+            )
+        return matches
 
     async def _get_required(
         self, video_id: UUID, *, populate_existing: bool = False
@@ -436,6 +514,17 @@ class SearchIndexRepository:
         language = fragment.language.strip() if fragment.language is not None else None
         if language == "":
             language = None
+        for sentence in fragment.sentences:
+            if (
+                not (
+                    fragment.start_seconds
+                    <= sentence.start_seconds
+                    < sentence.end_seconds
+                    <= fragment.end_seconds
+                )
+                or not sentence.text.strip()
+            ):
+                raise ValueError("Invalid timed sentence for fragment")
         return FragmentInput(
             position=fragment.position,
             start_seconds=float(fragment.start_seconds),
@@ -443,6 +532,7 @@ class SearchIndexRepository:
             transcript=transcript,
             embedding=SearchIndexRepository._normalize_embedding(fragment.embedding),
             language=language,
+            sentences=tuple(fragment.sentences),
         )
 
     @staticmethod
