@@ -8,7 +8,7 @@ import pytest
 
 from app.services.ml.contracts import TranscriptSegment
 from app.services.search.base import VideoDescriptor
-from app.services.search.boundaries import OllamaBoundarySelector
+from app.services.search.boundaries import OllamaBoundarySelector, SentenceBoundarySearch
 from app.services.search.hybrid import HybridFragmentSearchEngine, RetrievedFragmentCandidates
 from tests.unit.test_hybrid_search import (
     FakeHybridStore,
@@ -57,13 +57,42 @@ async def test_contracts_and_expands_using_real_sentence_ids() -> None:
         seen.append(payload)
         if len(seen) == 1:
             return decision("need_right")
-        return decision("complete", 9, 20)
+        return decision("complete", 9, 23)
 
     assert await search(lambda _: decision("complete", 9, 9)) == (45, 50, "line 9.")
-    assert await search(longer) == (45, 105, " ".join(f"line {i}." for i in range(9, 21)))
+    assert await search(longer) == (45, 120, " ".join(f"line {i}." for i in range(9, 24)))
     assert seen[0]["anchor"] == seen[1]["anchor"] == [8, 10]
-    assert [r[0] for r in seen[0]["sentences"]] == list(range(4, 15))
-    assert [r[0] for r in seen[1]["sentences"]] == list(range(4, 24))
+    assert [r[0] for r in seen[0]["sentences"]] == list(range(23))
+    assert [r[0] for r in seen[1]["sentences"]] == list(range(24))
+
+
+@pytest.mark.parametrize(
+    ("spacing", "oversized_at", "expected_range"),
+    [(1, None, (15, 136)), (30, None, (71, 80)), (1, 70, (71, 136)), (1, 80, (15, 80))],
+)
+async def test_first_call_offers_timed_context_and_preserves_a_short_answer(
+    spacing: int, oversized_at: int | None, expected_range: tuple[int, int]
+) -> None:
+    sentences = tuple(
+        TranscriptSegment(i * spacing, i * spacing + 1, "я" * 8000 if i == oversized_at else "ok")
+        for i in range(150)
+    )
+    start = sentences[75].start_seconds
+    windows = []
+
+    def choose(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(json.loads(request.content)["messages"][1]["content"])
+        windows.append([row[0] for row in payload["sentences"]])
+        assert payload["anchor"] == [75, 75]
+        return decision("complete", 75, 75)
+
+    async with httpx.AsyncClient(
+        base_url="http://selector.test", transport=httpx.MockTransport(choose)
+    ) as client:
+        selector = OllamaBoundarySelector(client, "qwen3:8b")
+        span = await SentenceBoundarySearch("moment?", sentences, selector).refine(start, start + 1)
+    assert windows == [list(range(*expected_range))]
+    assert span == sentences[75]
 
 
 @pytest.mark.parametrize(
@@ -71,7 +100,7 @@ async def test_contracts_and_expands_using_real_sentence_ids() -> None:
     [
         decision("complete", -1, 9),
         decision("complete", 10, 9),
-        decision("complete", 9, 20),
+        decision("complete", 9, 23),
         decision("no_match", 8, 9),
         decision("need_left"),
         httpx.Response(200, json={"message": {"content": "not JSON"}}),
