@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, HttpUrl, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     hybrid_dense_candidate_limit: int = 40
     hybrid_lexical_candidate_limit: int = 40
     hybrid_rerank_candidate_limit: int = 30
+    boundary_model: str | None = None
+    boundary_ollama_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
     hybrid_rrf_k: float = 60.0
     hybrid_temporal_iou_threshold: float = 0.5
 
@@ -74,6 +76,11 @@ class Settings(BaseSettings):
     reranker_batch_size: int = 8
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
+    @field_validator("boundary_model")
+    @classmethod
+    def normalize_boundary_model(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
     @field_validator("api_v1_prefix")
     @classmethod

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 Embedding = tuple[float, ...]
+SENTENCE_INDEX_FAMILY = "speech-hybrid-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,7 @@ class TranscriptChunk:
     end_seconds: float
     text: str
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
 
 
 class TranscriptChunkingStrategy(Protocol):
@@ -63,6 +65,7 @@ class IndexedFragment:
     transcript: str
     embedding: Embedding
     language: str | None = None
+    sentences: tuple[TranscriptSegment, ...] = ()
 
 
 class SpeechTranscriber(Protocol):

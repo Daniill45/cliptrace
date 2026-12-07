@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 from uuid import UUID
 
-from app.services.ml.contracts import CandidateReranker, QueryEmbedder
+from app.services.ml.contracts import CandidateReranker, QueryEmbedder, TranscriptSegment
 from app.services.search.base import SearchHit, VideoDescriptor
+from app.services.search.boundaries import (
+    BoundaryUnavailable,
+    InvalidWindow,
+    OllamaBoundarySelector,
+    SentenceBoundarySearch,
+)
 
 
 class RankedFragment(Protocol):
@@ -52,6 +60,7 @@ class RetrievedFragmentCandidates:
 
     dense: Sequence[RankedFragment]
     lexical: Sequence[RankedFragment]
+    sentences: Sequence[TranscriptSegment] = ()
 
 
 class HybridFragmentStore(Protocol):
@@ -99,6 +108,7 @@ class HybridFragmentSearchEngine:
         store: HybridFragmentStore,
         query_embedder: QueryEmbedder,
         reranker: CandidateReranker,
+        selector: OllamaBoundarySelector | None = None,
         dense_candidate_limit: int = 40,
         lexical_candidate_limit: int = 40,
         rerank_candidate_limit: int = 30,
@@ -115,6 +125,7 @@ class HybridFragmentSearchEngine:
             raise ValueError("Temporal IoU threshold must be in (0, 1]")
         if not math.isfinite(padding_seconds) or padding_seconds < 0:
             raise ValueError("Search padding must be finite and non-negative")
+        self._selector = selector
         self._store = store
         self._query_embedder = query_embedder
         self._reranker = reranker
@@ -127,7 +138,8 @@ class HybridFragmentSearchEngine:
 
     @property
     def version(self) -> str:
-        return f"hybrid/{self._query_embedder.model_id}+{self._reranker.model_id}"
+        version = f"hybrid/{self._query_embedder.model_id}+{self._reranker.model_id}"
+        return f"{version}/bounds-v1/{self._selector.model}" if self._selector else version
 
     async def search(
         self,
@@ -190,11 +202,15 @@ class HybridFragmentSearchEngine:
                 item.candidate.fragment_id,
             )
         )
-        selected = temporal_non_maximum_suppression(
-            reranked,
-            limit=limit,
-            iou_threshold=self._temporal_iou_threshold,
+        anchors = temporal_non_maximum_suppression(
+            reranked, limit=len(reranked), iou_threshold=self._temporal_iou_threshold
         )
+        selected = anchors[:limit]
+        if self._selector and retrieved.sentences:
+            boundaries = SentenceBoundarySearch(
+                normalized_query, retrieved.sentences, self._selector
+            )
+            selected = await self._refine_anchors(anchors, boundaries, limit)
         return tuple(
             SearchHit(
                 start_seconds=max(0.0, item.candidate.start_seconds - self._padding),
@@ -207,6 +223,44 @@ class HybridFragmentSearchEngine:
             )
             for item in selected
         )
+
+    async def _refine_anchors(
+        self, anchors: Sequence[_RerankedFragment], boundaries: SentenceBoundarySearch, limit: int
+    ) -> tuple[_RerankedFragment, ...]:
+        selected: tuple[_RerankedFragment, ...] = ()
+        deadline = asyncio.get_running_loop().time() + 30
+        for index, item in enumerate(anchors[: max(3, 2 * limit)]):
+            seed = item.candidate
+            try:
+                async with asyncio.timeout_at(deadline):
+                    span = await boundaries.refine(seed.start_seconds, seed.end_seconds)
+            except (TimeoutError, BoundaryUnavailable) as exc:
+                logging.getLogger(__name__).warning("Boundary refinement fallback: %s", exc)
+                return temporal_non_maximum_suppression(
+                    (*selected, *anchors[index:]),
+                    limit=limit,
+                    iou_threshold=self._temporal_iou_threshold,
+                )
+            except InvalidWindow as exc:
+                logging.getLogger(__name__).warning(
+                    "Boundary refinement fallback for anchor: %s", exc
+                )
+            else:
+                if span is None:
+                    continue
+                candidate = replace(
+                    seed,
+                    start_seconds=span.start_seconds,
+                    end_seconds=span.end_seconds,
+                    transcript=span.text,
+                )
+                item = replace(item, candidate=candidate)
+            selected = temporal_non_maximum_suppression(
+                (*selected, item), limit=limit, iou_threshold=self._temporal_iou_threshold
+            )
+            if len(selected) == limit:
+                break
+        return selected
 
 
 def reciprocal_rank_fuse(

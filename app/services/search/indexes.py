@@ -19,6 +19,7 @@ from app.db.models.search import SearchIndexStatus
 from app.db.models.video import VideoStatus
 from app.repositories.search import FragmentMatch, SearchIndexRepository
 from app.repositories.videos import VideoRepository
+from app.services.ml.contracts import SENTENCE_INDEX_FAMILY
 from app.services.search.hybrid import RetrievedFragmentCandidates
 
 
@@ -126,8 +127,10 @@ class SearchIndexService:
 class ReadySearchIndexStore:
     """Expose only ready fragment sets to the online semantic engine."""
 
-    def __init__(self, repository: SearchIndexRepository) -> None:
-        self._repository = repository
+    def __init__(self, session: AsyncSession, *, include_sentences: bool = False) -> None:
+        self._session = session
+        self._repository = SearchIndexRepository(session)
+        self._include_sentences = include_sentences
 
     async def search(
         self,
@@ -164,4 +167,16 @@ class ReadySearchIndexStore:
             raise SearchIndexNotReadyError(index.status.value)
         dense = await self._repository.search_dense(video_id, query_embedding, dense_limit)
         lexical = await self._repository.search_lexical(video_id, query_text, lexical_limit)
-        return RetrievedFragmentCandidates(dense=tuple(dense), lexical=tuple(lexical))
+        sentences = (
+            await self._repository.load_sentences(video_id)
+            if self._include_sentences
+            and (dense or lexical)
+            and (index.pipeline_version or "").startswith(SENTENCE_INDEX_FAMILY + "/")
+            else ()
+        )
+        # This endpoint's read-only transaction owns the shared readiness lock. Materialize
+        # one generation and release the lock before the model runs or the worker reindexes.
+        await self._session.commit()
+        return RetrievedFragmentCandidates(
+            dense=tuple(dense), lexical=tuple(lexical), sentences=sentences
+        )

@@ -41,6 +41,11 @@ def test_semantic_chunker_overlaps_complete_punctuation_bounded_sentences() -> N
         language="en",
     )
 
+    assert (
+        chunks[0].sentences[-1]
+        == chunks[1].sentences[0]
+        == TranscriptSegment(2.1, 4.0, "Second sentence.")
+    )
     assert SemanticTranscriptChunker.version == "semantic-pause-punct-v1"
     assert [
         (chunk.start_seconds, chunk.end_seconds, chunk.text, chunk.language) for chunk in chunks
