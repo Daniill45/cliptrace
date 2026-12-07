@@ -210,12 +210,7 @@ class HybridFragmentSearchEngine:
             boundaries = SentenceBoundarySearch(
                 normalized_query, retrieved.sentences, self._selector
             )
-            try:
-                # A single budget across all anchors, including cold-start or unavailable servers.
-                async with asyncio.timeout(30):
-                    selected = await self._refine_anchors(anchors, boundaries, limit)
-            except (TimeoutError, BoundaryUnavailable) as exc:
-                logging.getLogger(__name__).warning("Boundary refinement fallback: %s", exc)
+            selected = await self._refine_anchors(anchors, boundaries, limit)
         return tuple(
             SearchHit(
                 start_seconds=max(0.0, item.candidate.start_seconds - self._padding),
@@ -233,10 +228,19 @@ class HybridFragmentSearchEngine:
         self, anchors: Sequence[_RerankedFragment], boundaries: SentenceBoundarySearch, limit: int
     ) -> tuple[_RerankedFragment, ...]:
         selected: tuple[_RerankedFragment, ...] = ()
-        for item in anchors[: max(3, 2 * limit)]:
+        deadline = asyncio.get_running_loop().time() + 30
+        for index, item in enumerate(anchors[: max(3, 2 * limit)]):
             seed = item.candidate
             try:
-                span = await boundaries.refine(seed.start_seconds, seed.end_seconds)
+                async with asyncio.timeout_at(deadline):
+                    span = await boundaries.refine(seed.start_seconds, seed.end_seconds)
+            except (TimeoutError, BoundaryUnavailable) as exc:
+                logging.getLogger(__name__).warning("Boundary refinement fallback: %s", exc)
+                return temporal_non_maximum_suppression(
+                    (*selected, *anchors[index:]),
+                    limit=limit,
+                    iou_threshold=self._temporal_iou_threshold,
+                )
             except InvalidWindow as exc:
                 logging.getLogger(__name__).warning(
                     "Boundary refinement fallback for anchor: %s", exc

@@ -523,9 +523,8 @@ async def test_semantic_index_lifecycle_and_exact_pgvector_search(
             [1, 3.0, 4.0, "первый сюжет"],
             [2, 7.0, 9.0, "второй сюжет"],
         ]
-        if payload["anchor"] == [0, 1]:
-            return BoundaryDecision(status="complete", first=1, last=1)
-        return BoundaryDecision(status="no_match", first=None, last=None)
+        assert "anchor" not in payload
+        return BoundaryDecision(status="complete", first=1, last=1)
 
     monkeypatch.setattr(OllamaBoundarySelector, "choose", choose)
     application = create_app(semantic_settings)
